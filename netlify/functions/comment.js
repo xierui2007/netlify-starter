@@ -111,6 +111,10 @@ exports.handler = async (event) => {
     const info = {
       pooler: /-pooler\./.test(env.PG_HOST || ''),
       hostTail: (env.PG_HOST || '').split('.').slice(-3).join('.'),
+      // Neon 主机名形如 ep-cool-name-123456-pooler.<region>.aws.neon.tech
+      // 中段数字就是项目 ID，可与控制台右上角比对，确认没抄别的项目
+      hostProject: ((env.PG_HOST || '').match(/-(\d{6,})-pooler\./) || [])[1] || null,
+      hostLen: (env.PG_HOST || '').length,
       port: env.PG_PORT || null,
       db: env.PG_DB || null,
       user: env.PG_USER || null,
