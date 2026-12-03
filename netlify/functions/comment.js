@@ -104,6 +104,36 @@ exports.handler = async (event) => {
   const qs = event.queryStringParameters || {};
   const action = qs.action || '';
 
+  // 诊断：不依赖数据库，用来确认环境变量是否被正确注入（?action=ping）
+  if (action === 'ping') {
+    const env = process.env;
+    const pw = env.PG_PASSWORD || '';
+    const info = {
+      pooler: /-pooler\./.test(env.PG_HOST || ''),
+      hostTail: (env.PG_HOST || '').split('.').slice(-3).join('.'),
+      port: env.PG_PORT || null,
+      db: env.PG_DB || null,
+      user: env.PG_USER || null,
+      passLen: pw.length,
+      passWrappedQuotes: /^["'].*["']$/.test(pw),
+      passHasSpace: /\s/.test(pw),
+      passHasAt: pw.indexOf('@') >= 0,
+      passHasHash: pw.indexOf('#') >= 0,
+      ssl: env.PG_SSL || null,
+      adminSet: !!env.ADMIN_TOKEN,
+      adminLen: (env.ADMIN_TOKEN || '').length,
+      node: process.version,
+    };
+    try {
+      await pool.query('SELECT 1 AS ok');
+      info.dbConnect = 'ok';
+    } catch (e) {
+      info.dbConnect = 'fail';
+      info.dbError = String((e && e.message) || e).slice(0, 200);
+    }
+    return json(event, 200, { errno: 0, data: info });
+  }
+
   try {
     await ensureSchema();
 
