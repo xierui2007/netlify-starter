@@ -10,12 +10,18 @@
 
 const { Pool } = require('pg');
 
+// 密码清洗：从 Neon 连接串里复制时，很容易把 user:pass@host 的那个 @ 一起带进来
+// （Neon 生成的密码不会以 @ 结尾），这里顺手去掉首尾引号和尾随 @，避免因复制方式失败
+const RAW_PW = String(process.env.PG_PASSWORD || '');
+const PG_PW = RAW_PW.replace(/^["']|["']$/g, '').replace(/@+$/, '');
+const PW_CHANGED = RAW_PW !== PG_PW;
+
 const pool = new Pool({
   host: process.env.PG_HOST,
   port: Number(process.env.PG_PORT || 5432),
   database: process.env.PG_DB,
   user: process.env.PG_USER,
-  password: process.env.PG_PASSWORD,
+  password: PG_PW,
   ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: false } : false,
   max: 3,
   idleTimeoutMillis: 10000,
@@ -119,6 +125,8 @@ exports.handler = async (event) => {
       db: env.PG_DB || null,
       user: env.PG_USER || null,
       passLen: pw.length,
+      passCleanedLen: PG_PW.length,
+      passCleaned: PW_CHANGED,
       passWrappedQuotes: /^["'].*["']$/.test(pw),
       passHasSpace: /\s/.test(pw),
       passHasAt: pw.indexOf('@') >= 0,
