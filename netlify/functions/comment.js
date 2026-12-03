@@ -1,5 +1,6 @@
 const RAW_HANDLER = process.env._HANDLER;
-process.env._HANDLER = 'comment.handler';   // ← 必须在 require 之前
+process.env._HANDLER = 'comment.handler';
+process.env.NODE_ENV = 'netlify';          // ← 本次新增，必须在 require 之前
 
 const http = require('http');
 const Waline = require('@waline/vercel');
@@ -12,7 +13,6 @@ const inner = serverless(http.createServer(app));
 
 exports.handler = async (event, context) => {
   const qs = event.queryStringParameters || {};
-
   if (qs.__diag === '1') {
     return {
       statusCode: 200,
@@ -20,10 +20,10 @@ exports.handler = async (event, context) => {
       body: JSON.stringify({
         rawHandler: RAW_HANDLER || null,
         handlerNow: process.env._HANDLER,
+        nodeEnv: process.env.NODE_ENV,
         prefixUsed: `/.netlify/functions/${(process.env._HANDLER || '').replace(/\.handler$/, '')}`,
         eventPath: event.path,
         rawUrl: event.rawUrl,
-        host: event.headers && (event.headers.host || event.headers.Host),
       }),
     };
   }
