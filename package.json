@@ -1,20 +1,9 @@
 {
-  "name": "netlify-starter",
+  "name": "ciallo-comment",
   "version": "1.0.0",
-  "description": "An Waline starter repository for deploy to netlify.com",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/walinejs/netlify-starter.git"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "bugs": {
-    "url": "https://github.com/walinejs/netlify-starter/issues"
-  },
-  "homepage": "https://github.com/walinejs/netlify-starter#readme",
+  "private": true,
+  "description": "Ciallo comment backend for GitHub Pages blog",
   "dependencies": {
-    "@waline/vercel": "^1.31.9",
-    "serverless-http": "^4.0.0"
+    "pg": "^8.13.1"
   }
 }
