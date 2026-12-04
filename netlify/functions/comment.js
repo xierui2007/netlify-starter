@@ -459,12 +459,25 @@ exports.handler = async (event) => {
       if (!text && !image) {
         return json(event, 400, { errno: 1, errmsg: '写点什么，或者贴张图' });
       }
-      const r = await pool.query(
-        `INSERT INTO blog_memo (body, tags, image)
-         VALUES ($1, $2, $3)
-         RETURNING id, body, tags, image, visible, created_at`,
-        [text, tags, image || null]
-      );
+      /* 可选：补记以前的日期（不填就是现在） */
+      let when = null;
+      if (body.at) {
+        const d = new Date(body.at);
+        if (!isNaN(d.getTime())) when = d.toISOString();
+      }
+      const r = when
+        ? await pool.query(
+            `INSERT INTO blog_memo (body, tags, image, created_at)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id, body, tags, image, visible, created_at`,
+            [text, tags, image || null, when]
+          )
+        : await pool.query(
+            `INSERT INTO blog_memo (body, tags, image)
+             VALUES ($1, $2, $3)
+             RETURNING id, body, tags, image, visible, created_at`,
+            [text, tags, image || null]
+          );
       return json(event, 200, { errno: 0, data: memoOut(r.rows[0]) });
     }
 
