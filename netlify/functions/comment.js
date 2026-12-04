@@ -11,12 +11,14 @@
 //   GET  ?action=site                       全站总访问量
 //   POST ?action=siteview                   全站总访问量 +1
 //   POST ?action=seed {token,site,views}    把旧的统计数字灌进来（一次性）
-//   GET  ?action=memos&limit=20&offset=0&tag= 随笔列表 + 标签计数
+//   GET  ?action=memos&limit=20&offset=0&tag=&day=&q=  随笔列表 + 标签计数
+//   GET  ?action=memo_days                  有随笔的日期 + 当天条数（日历打点）
 //   GET  ?action=random                     随机一条带图的随笔（首页那张“随机一帧”）
 //   POST ?action=memo_new  {token,body,tags,image}   发一则随笔
 //   POST ?action=memo_edit {token,id,...}    改 / 隐藏
 //   POST ?action=memo_del  {token,id}        删
-//   POST ?action=upload {token,data,ext}     把图提交进仓库 assets/memo/（GitHub API）
+//   POST ?action=upload {token,data,ext}     存图：有 GITHUB_TOKEN 就进仓库，否则进 Neon
+//   GET  ?action=asset&id=xxx               取图（upload 存进 Neon 时用）
 
 const crypto = require('crypto');
 const { Pool } = require('pg');
@@ -42,9 +44,10 @@ const pool = new Pool({
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const SITE_PATH = '__site__';          /* blog_pageview 里用这一行存全站总访问量 */
 
-/* 图片没有服务器可存，就存进自己的仓库：Function 用 GitHub API 提交
-   assets/memo/<日期-随机>.webp，Pages 会在几十秒内把它发布出来。
-   令牌只需要这一个仓库的 contents:write，别给 repo 全权限。 */
+/* 图片有两种存法：
+   ① 配了 GITHUB_TOKEN：用 GitHub API 提交进仓库 assets/memo/，由 Pages 托管；
+   ② 没配：直接存进 Neon 的 blog_asset（bytea），由 ?action=asset 读出来。
+   ② 不需要任何额外配置，一张压到 200KB 的图约等于 200KB 存储。 */
 const GH_TOKEN = process.env.GITHUB_TOKEN || '';
 const GH_REPO = process.env.GITHUB_REPO || 'xierui2007/xierui2007.github.io';
 const GH_BRANCH = process.env.GITHUB_BRANCH || 'main';
@@ -94,6 +97,13 @@ function ensureSchema() {
         created_at timestamptz NOT NULL DEFAULT now()
       );
       CREATE INDEX IF NOT EXISTS blog_memo_time_idx ON blog_memo (created_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS blog_asset (
+        id text PRIMARY KEY,
+        mime text NOT NULL,
+        bytes bytea NOT NULL,
+        size integer NOT NULL DEFAULT 0,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
     `).catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
@@ -224,6 +234,7 @@ exports.handler = async (event) => {
       adminSet: !!env.ADMIN_TOKEN,
       adminLen: (env.ADMIN_TOKEN || '').length,
       ghToken: !!GH_TOKEN,
+      imgMode: GH_TOKEN ? 'github' : 'neon',
       ghRepo: GH_REPO,
       ghBranch: GH_BRANCH,
       memoDir: MEMO_DIR,
@@ -343,6 +354,8 @@ exports.handler = async (event) => {
       const limit = Math.min(60, Math.max(1, parseInt(qs.limit, 10) || 20));
       const offset = Math.max(0, parseInt(qs.offset, 10) || 0);
       const tag = str(qs.tag, 24);
+      const day = /^\d{4}-\d{2}-\d{2}$/.test(String(qs.day || '')) ? String(qs.day) : '';
+      const q = str(qs.q, 40).replace(/[%_\\]/g, ' ');
 
       const params = [];
       let where = 'visible = true';
@@ -350,6 +363,16 @@ exports.handler = async (event) => {
         params.push(tag);
         where += ` AND $${params.length} = ANY(tags)`;
       }
+      /* 日期按东八区算：库里存的是 timestamptz，直接比较 date 会差一天 */
+      if (day) {
+        params.push(day);
+        where += ` AND (created_at AT TIME ZONE 'Asia/Shanghai')::date = $${params.length}::date`;
+      }
+      if (q) {
+        params.push('%' + q + '%');
+        where += ` AND body ILIKE $${params.length}`;
+      }
+      const filterVals = params.slice();
       params.push(limit, offset);
 
       const [list, total, allTotal, tagRows] = await Promise.all([
@@ -359,7 +382,7 @@ exports.handler = async (event) => {
            LIMIT $${params.length - 1} OFFSET $${params.length}`,
           params
         ),
-        pool.query(`SELECT count(*)::int AS n FROM blog_memo WHERE ${where}`, tag ? [tag] : []),
+        pool.query(`SELECT count(*)::int AS n FROM blog_memo WHERE ${where}`, filterVals),
         pool.query('SELECT count(*)::int AS n FROM blog_memo WHERE visible = true'),
         pool.query(
           `SELECT t AS tag, count(*)::int AS n FROM blog_memo, unnest(tags) AS t
@@ -375,10 +398,44 @@ exports.handler = async (event) => {
           offset,
           limit,
           tag: tag || '',
+          day,
+          q,
           tags: tagRows.rows.map((r) => ({ tag: r.tag, n: Number(r.n) })),
           items: list.rows.map(memoOut),
         },
       });
+    }
+
+    /* 日历打点：哪些天写过、各几则 */
+    if (method === 'GET' && action === 'memo_days') {
+      const r = await pool.query(
+        `SELECT to_char(created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS d,
+                count(*)::int AS n
+         FROM blog_memo WHERE visible = true
+         GROUP BY d ORDER BY d DESC LIMIT 800`
+      );
+      return json(event, 200, {
+        errno: 0,
+        data: { days: r.rows.map((x) => ({ d: x.d, n: Number(x.n) })) },
+      });
+    }
+
+    /* 存进 Neon 的图：原样吐回去，带一年强缓存（id 不会复用） */
+    if (method === 'GET' && action === 'asset') {
+      const id = str(qs.id, 40);
+      if (!id) return json(event, 400, { errno: 1, errmsg: '缺少 id' });
+      const r = await pool.query('SELECT mime, bytes FROM blog_asset WHERE id = $1', [id]);
+      if (!r.rows.length) return json(event, 404, { errno: 1, errmsg: '没有这张图' });
+      return {
+        statusCode: 200,
+        isBase64Encoded: true,
+        headers: {
+          'content-type': r.rows[0].mime || 'image/webp',
+          'cache-control': 'public, max-age=31536000, immutable',
+          'access-control-allow-origin': '*',
+        },
+        body: Buffer.from(r.rows[0].bytes).toString('base64'),
+      };
     }
 
     /* 首页那张“随机一帧”：只在有图的随笔里抽，避免抽到纯文字空图 */
@@ -464,12 +521,6 @@ exports.handler = async (event) => {
       if (!(await checkAdmin(body.token))) {
         return json(event, 401, { errno: 1, errmsg: '口令不对' });
       }
-      if (!GH_TOKEN) {
-        return json(event, 501, {
-          errno: 1,
-          errmsg: '还没配置 GITHUB_TOKEN，暂时只能填图片链接',
-        });
-      }
       const b64 = String(body.data || '').replace(/^data:[^;,]+;base64,/, '');
       if (!b64) return json(event, 400, { errno: 1, errmsg: '没有图片数据' });
       const buf = Buffer.from(b64, 'base64');
@@ -479,6 +530,26 @@ exports.handler = async (event) => {
       }
       const m = String(body.ext || 'webp').toLowerCase().match(/^(webp|png|jpe?g|gif|avif)$/);
       const ext = m ? m[0].replace('jpeg', 'jpg') : 'webp';
+
+      /* 没有令牌就走 Neon：不依赖任何外部配置，代价是图要从函数里读出来 */
+      if (!GH_TOKEN) {
+        const id = Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
+        const mime = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
+        await pool.query(
+          'INSERT INTO blog_asset (id, mime, bytes, size) VALUES ($1, $2, $3, $4)',
+          [id, mime, buf, buf.length]
+        );
+        const host = String((event.headers && (event.headers.host || event.headers.Host)) || '');
+        const proto = String((event.headers && event.headers['x-forwarded-proto']) || 'https');
+        const url = host
+          ? `${proto}://${host}/.netlify/functions/comment?action=asset&id=${id}`
+          : `?action=asset&id=${id}`;
+        return json(event, 200, {
+          errno: 0,
+          data: { path: url, raw: url, size: buf.length, mode: 'neon' },
+        });
+      }
+
       const stamp = new Date().toISOString().slice(0, 10);
       const name = `${stamp}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
       const path = `${MEMO_DIR}/${name}`;
