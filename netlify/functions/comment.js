@@ -6,8 +6,13 @@
 //   POST ?action=view  {path}               阅读量 +1
 //   GET  ?action=views&path=/1.html         只取阅读量
 //   POST ?action=login  {token}             校验管理员口令
+//   POST ?action=setpass {old,next}         改管理密码（存进数据库，不必再动环境变量）
 //   POST ?action=delete {id,token}          删评论
+//   GET  ?action=site                       全站总访问量
+//   POST ?action=siteview                   全站总访问量 +1
+//   POST ?action=seed {token,site,views}    把旧的统计数字灌进来（一次性）
 
+const crypto = require('crypto');
 const { Pool } = require('pg');
 
 // 密码清洗：从 Neon 连接串里复制时，很容易把 user:pass@host 的那个 @ 一起带进来
@@ -29,10 +34,17 @@ const pool = new Pool({
 });
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+const SITE_PATH = '__site__';          /* blog_pageview 里用这一行存全站总访问量 */
 const ALLOWED = (process.env.SECURE_DOMAINS || 'xierui2007.github.io')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+
+/* 管理密码做一层 sha256，库里不落明文。
+   盐固定写在代码里就够——它不是对抗拖库的攻击面，只是防止邻居顺手看库。 */
+function hashPass(p) {
+  return crypto.createHash('sha256').update('ciallo::' + String(p)).digest('hex');
+}
 
 let schemaReady = null;
 function ensureSchema() {
@@ -54,9 +66,35 @@ function ensureSchema() {
         path text PRIMARY KEY,
         views bigint NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS blog_setting (
+        key text PRIMARY KEY,
+        value text NOT NULL
+      );
     `).catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
+}
+
+async function getSetting(key) {
+  const r = await pool.query('SELECT value FROM blog_setting WHERE key = $1', [key]);
+  return r.rows.length ? r.rows[0].value : '';
+}
+
+async function setSetting(key, value) {
+  await pool.query(
+    `INSERT INTO blog_setting (key, value) VALUES ($1, $2)
+     ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    [key, value]
+  );
+}
+
+/* 口令有两种：环境变量里的 ADMIN_TOKEN（后备），或用户在页面上自己设的密码 */
+async function checkAdmin(token) {
+  const t = String(token == null ? '' : token).trim().slice(0, 200);
+  if (!t) return false;
+  if (ADMIN_TOKEN && t === ADMIN_TOKEN) return true;
+  const h = await getSetting('admin_pass');
+  return !!h && h === hashPass(t);
 }
 
 function cors(event) {
@@ -166,15 +204,72 @@ exports.handler = async (event) => {
       return json(event, 200, { errno: 0, data: { views: Number(r.rows[0].views) } });
     }
 
+    /* ---- 全站总访问量 ---------------------------------------------------- */
+    if (method === 'GET' && action === 'site') {
+      return json(event, 200, { errno: 0, data: { views: await getViews(SITE_PATH) } });
+    }
+
+    if (method === 'POST' && action === 'siteview') {
+      const r = await pool.query(
+        `INSERT INTO blog_pageview (path, views) VALUES ($1, 1)
+         ON CONFLICT (path) DO UPDATE SET views = blog_pageview.views + 1
+         RETURNING views`,
+        [SITE_PATH]
+      );
+      return json(event, 200, { errno: 0, data: { views: Number(r.rows[0].views) } });
+    }
+
+    /* ---- 改管理密码 ------------------------------------------------------ */
+    if (method === 'POST' && action === 'setpass') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.old))) {
+        return json(event, 401, { errno: 1, errmsg: '当前口令不对，改不了' });
+      }
+      const next = String(body.next == null ? '' : body.next).trim();
+      if (next.length < 6 || next.length > 64) {
+        return json(event, 400, { errno: 1, errmsg: '密码要 6 到 64 位' });
+      }
+      await setSetting('admin_pass', hashPass(next));
+      return json(event, 200, { errno: 0, data: true });
+    }
+
+    /* ---- 一次性灌入旧统计（换掉不蒜子时用） ------------------------------ */
+    if (method === 'POST' && action === 'seed') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.token))) {
+        return json(event, 401, { errno: 1, errmsg: '没有权限' });
+      }
+      const views = body.views && typeof body.views === 'object' ? body.views : {};
+      let n = 0;
+      for (const key of Object.keys(views)) {
+        const path = str(key, 200) || '/';
+        const num = Math.max(0, parseInt(views[key], 10) || 0);
+        await pool.query(
+          `INSERT INTO blog_pageview (path, views) VALUES ($1, $2)
+           ON CONFLICT (path) DO UPDATE SET views = excluded.views`,
+          [path, num]
+        );
+        n += 1;
+      }
+      if (body.site != null) {
+        await pool.query(
+          `INSERT INTO blog_pageview (path, views) VALUES ($1, $2)
+           ON CONFLICT (path) DO UPDATE SET views = excluded.views`,
+          [SITE_PATH, Math.max(0, parseInt(body.site, 10) || 0)]
+        );
+      }
+      return json(event, 200, { errno: 0, data: { seeded: n } });
+    }
+
     if (method === 'POST' && action === 'login') {
       const body = parseBody(event);
-      const ok = ADMIN_TOKEN && str(body.token, 80) === ADMIN_TOKEN;
+      const ok = await checkAdmin(body.token);
       return json(event, ok ? 200 : 401, ok ? { errno: 0, data: true } : { errno: 1, errmsg: '口令不对' });
     }
 
     if (method === 'POST' && action === 'delete') {
       const body = parseBody(event);
-      if (!ADMIN_TOKEN || str(body.token, 80) !== ADMIN_TOKEN) {
+      if (!(await checkAdmin(body.token))) {
         return json(event, 401, { errno: 1, errmsg: '没有删除权限' });
       }
       const id = Number(body.id);
