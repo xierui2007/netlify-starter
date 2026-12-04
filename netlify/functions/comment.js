@@ -13,10 +13,12 @@
 //   POST ?action=seed {token,site,views}    把旧的统计数字灌进来（一次性）
 //   GET  ?action=memos&limit=20&offset=0&tag=&day=&q=  随笔列表 + 标签计数
 //   GET  ?action=memo_days                  有随笔的日期 + 当天条数（日历打点）
-//   GET  ?action=random                     随机一条带图的随笔（首页那张“随机一帧”）
-//   POST ?action=memo_new  {token,body,tags,image}   发一则随笔
+//   GET  ?action=random                     随机一帧：带图随笔 + 每本书封，平分概率
+//   POST ?action=memo_new  {token,body,tags,image,source,ref,meta,at}  发一则 / 同步一则
 //   POST ?action=memo_edit {token,id,...}    改 / 隐藏
 //   POST ?action=memo_del  {token,id}        删
+//   POST ?action=memo_hide {token,source}    整个来源收起 / 放出
+//   POST ?action=memo_prune {token,source,refs}  对账：源站删掉的想法，网站也删
 //   POST ?action=upload {token,data,ext}     存图：有 GITHUB_TOKEN 就进仓库，否则进 Neon
 //   GET  ?action=asset&id=xxx               取图（upload 存进 Neon 时用）
 
@@ -188,6 +190,42 @@ const memoOut = (r) => ({
   source: r.source || 'manual',
   meta: r.meta || null,
 });
+
+/* 外部来源的 meta 不可控（书名、原文摘录都可能很长），
+   逐个字段裁短再序列化，避免整体 slice 把 JSON 切坏导致 jsonb 解析失败 */
+function packMeta(input) {
+  let src;
+  try {
+    src = JSON.parse(JSON.stringify(input));
+  } catch (e) {
+    return null;
+  }
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return null;
+
+  const clip = (v, n) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n);
+  const out = {};
+  for (const k of Object.keys(src).slice(0, 20)) {
+    const v = src[k];
+    if (v == null) continue;
+    if (typeof v === 'string') out[k] = clip(v, k === 'abstract' ? 1200 : 400);
+    else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+  }
+  let s = JSON.stringify(out);
+  if (s.length > 4000 && out.abstract) {
+    delete out.abstract;
+    s = JSON.stringify(out);
+  }
+  if (s.length > 4000) {
+    s = JSON.stringify({
+      book: out.book || '',
+      author: out.author || '',
+      cover: out.cover || '',
+      link: out.link || '',
+      kind: out.kind || '',
+    });
+  }
+  return s.slice(0, 4000);
+}
 
 function parseBody(event) {
   if (!event.body) return {};
@@ -448,20 +486,56 @@ exports.handler = async (event) => {
       };
     }
 
-    /* 首页那张“随机一帧”：只在有图的随笔里抽，避免抽到纯文字空图 */
-    /* 首页那张“随机一帧”：优先抽带图的，没有带图的就退到最新一条；
-       同时回报总则数，首屏底栏要用。 */
+    /* 首页那张“随机一帧”
+       ------------------------------------------------------------------
+       抽签池由两类等价候选组成，一个候选 = 一张画面：
+         1. 所有带图（含 gif）的随笔，一张图算一个；
+         2. 每本「写过想法、且有封面」的书，整本书只算一个（书封当画面）。
+       所以 20 本有想法的书 + 30 张图 = 50 个候选，每张画面 2% 概率。
+       抽中某本书时，再从这本书里随机取一条想法，点进去就是那条随笔。 */
     if (method === 'GET' && action === 'random') {
-      const [pic, cnt] = await Promise.all([
+      const [pick, cnt] = await Promise.all([
         pool.query(
-          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
-           WHERE visible = true AND image IS NOT NULL AND image <> ''
-           ORDER BY random() LIMIT 1`
+          `WITH cand AS (
+             SELECT 'memo'::text AS kind, id, ''::text AS book
+             FROM blog_memo
+             WHERE visible = true AND image IS NOT NULL AND image <> ''
+             UNION ALL
+             SELECT 'book'::text AS kind, min(id) AS id,
+                    COALESCE(meta->>'book', '') AS book
+             FROM blog_memo
+             WHERE visible = true
+               AND source = 'weread'
+               AND COALESCE(meta->>'book', '') <> ''
+               AND COALESCE(meta->>'cover', '') <> ''
+             GROUP BY meta->>'book'
+           )
+           SELECT kind, id, book FROM cand ORDER BY random() LIMIT 1`
         ),
         pool.query('SELECT count(*)::int AS n FROM blog_memo WHERE visible = true'),
       ]);
       const total = cnt.rows[0].n;
-      let row = pic.rows[0] || null;
+      const hit = pick.rows[0] || null;
+      let row = null;
+
+      if (hit && hit.kind === 'book') {
+        const one = await pool.query(
+          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
+           WHERE visible = true AND source = 'weread' AND COALESCE(meta->>'book', '') = $1
+           ORDER BY random() LIMIT 1`,
+          [hit.book]
+        );
+        row = one.rows[0] || null;
+      } else if (hit) {
+        const one = await pool.query(
+          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
+           WHERE id = $1`,
+          [hit.id]
+        );
+        row = one.rows[0] || null;
+      }
+
+      /* 池子是空的（还没有任何图和书封）时，退到最新一条，用文字顶上 */
       if (!row && total) {
         const last = await pool.query(
           `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
@@ -490,7 +564,7 @@ exports.handler = async (event) => {
       const SRC_OK = ['weread', 'bangumi', 'douban'];
       const source = SRC_OK.includes(str(body.source, 16)) ? str(body.source, 16) : 'manual';
       const ref = source === 'manual' ? null : str(body.ref, 120) || null;
-      const meta = source !== 'manual' && body.meta ? JSON.stringify(body.meta).slice(0, 4000) : null;
+      const meta = source !== 'manual' && body.meta ? packMeta(body.meta) : null;
 
       /* 可选：补记以前的日期（不填就是现在） */
       let when = null;
@@ -498,12 +572,20 @@ exports.handler = async (event) => {
         const d = new Date(body.at);
         if (!isNaN(d.getTime())) when = d.toISOString();
       }
-      /* 同一个 source+ref 只进一次；重复调用返回既有的那一条，不报错 */
+      /* 同一个 source+ref 只存一条：再同步时把正文 / 原文 / 书籍信息更新成最新的，
+         这样在微信读书里改了想法，网站端也跟着改；创建时间没传就保留原来的。
+         manual 没有 ref，永远走插入。 */
       const r = await pool.query(
         `INSERT INTO blog_memo (body, tags, image, created_at, source, ref, meta)
          VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()), $5, $6, $7::jsonb)
-         ON CONFLICT (source, ref) WHERE ref IS NOT NULL DO NOTHING
-         RETURNING id, body, tags, image, visible, created_at, source, meta`,
+         ON CONFLICT (source, ref) WHERE ref IS NOT NULL
+         DO UPDATE SET
+           body = EXCLUDED.body,
+           meta = EXCLUDED.meta,
+           created_at = CASE WHEN $4::timestamptz IS NULL THEN blog_memo.created_at
+                             ELSE EXCLUDED.created_at END
+         RETURNING id, body, tags, image, visible, created_at, source, meta,
+                   (xmax = 0) AS inserted`,
         [text, tags, image || null, when, source, ref, meta]
       );
       if (!r.rows.length) {
@@ -511,10 +593,63 @@ exports.handler = async (event) => {
           errno: 0,
           data: null,
           skipped: true,
-          errmsg: '这条之前已经同步过了',
+          errmsg: '这条没有写进去',
         });
       }
-      return json(event, 200, { errno: 0, data: memoOut(r.rows[0]) });
+      const saved = r.rows[0];
+      return json(event, 200, {
+        errno: 0,
+        data: memoOut(saved),
+        inserted: saved.inserted === true,
+        updated: saved.inserted !== true,
+      });
+    }
+
+    /* 对账：源站（微信读书）里已经删掉的想法，网站上也要撤下来。
+       传当前仍然存在的 ref 列表，这个来源里不在名单上的就删。
+       两重保险：refs 不能为空；删掉的量超过存量一半时直接中止，
+       免得某次接口抽风拉回半截数据，把整段随笔抹了。 */
+    if (method === 'POST' && action === 'memo_prune') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.token))) {
+        return json(event, 401, { errno: 1, errmsg: '口令不对' });
+      }
+      const src = str(body.source, 16);
+      if (!src || src === 'manual') {
+        return json(event, 400, { errno: 1, errmsg: '要指定来源' });
+      }
+      const refs = Array.isArray(body.refs)
+        ? body.refs.map((x) => str(x, 120)).filter(Boolean).slice(0, 5000)
+        : [];
+      if (!refs.length) {
+        return json(event, 400, { errno: 1, errmsg: 'refs 是空的，不敢删' });
+      }
+      const cnt = await pool.query(
+        'SELECT count(*)::int AS n FROM blog_memo WHERE source = $1',
+        [src]
+      );
+      const exist = cnt.rows[0].n;
+      if (!body.force && exist > 6 && refs.length < exist * 0.5) {
+        return json(event, 409, {
+          errno: 1,
+          errmsg: `源站只回了 ${refs.length} 条，网站上有 ${exist} 条，疑似拉取不全，已中止`,
+        });
+      }
+      const r = await pool.query(
+        `DELETE FROM blog_memo
+         WHERE source = $1 AND (ref IS NULL OR NOT (ref = ANY($2::text[])))
+         RETURNING id, ref, COALESCE(meta->>'book', '') AS book`,
+        [src, refs]
+      );
+      return json(event, 200, {
+        errno: 0,
+        data: {
+          source: src,
+          removed: r.rowCount,
+          ids: r.rows.map((x) => Number(x.id)),
+          books: [...new Set(r.rows.map((x) => x.book).filter(Boolean))],
+        },
+      });
     }
 
     if (method === 'POST' && action === 'memo_edit') {
