@@ -509,31 +509,22 @@ exports.handler = async (event) => {
                AND COALESCE(meta->>'book', '') <> ''
                AND COALESCE(meta->>'cover', '') <> ''
              GROUP BY meta->>'book'
+           ), pick AS (
+             SELECT kind, id, book FROM cand ORDER BY random() LIMIT 1
            )
-           SELECT kind, id, book FROM cand ORDER BY random() LIMIT 1`
+           SELECT m.id, m.body, m.tags, m.image, m.visible, m.created_at, m.source, m.meta
+           FROM blog_memo m, pick p
+           WHERE m.visible = true AND (
+             (p.kind = 'book' AND m.source = 'weread'
+              AND COALESCE(m.meta->>'book', '') = p.book)
+             OR (p.kind = 'memo' AND m.id = p.id)
+           )
+           ORDER BY random() LIMIT 1`
         ),
         pool.query('SELECT count(*)::int AS n FROM blog_memo WHERE visible = true'),
       ]);
       const total = cnt.rows[0].n;
-      const hit = pick.rows[0] || null;
-      let row = null;
-
-      if (hit && hit.kind === 'book') {
-        const one = await pool.query(
-          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
-           WHERE visible = true AND source = 'weread' AND COALESCE(meta->>'book', '') = $1
-           ORDER BY random() LIMIT 1`,
-          [hit.book]
-        );
-        row = one.rows[0] || null;
-      } else if (hit) {
-        const one = await pool.query(
-          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
-           WHERE id = $1`,
-          [hit.id]
-        );
-        row = one.rows[0] || null;
-      }
+      let row = pick.rows[0] || null;
 
       /* 池子是空的（还没有任何图和书封）时，退到最新一条，用文字顶上 */
       if (!row && total) {
