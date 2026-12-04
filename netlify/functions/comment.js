@@ -123,7 +123,8 @@ async function checkAdmin(token) {
 
 function cors(event) {
   const origin = (event.headers && (event.headers.origin || event.headers.Origin)) || '';
-  const ok = ALLOWED.some((d) => origin === 'https://' + d);
+  const ok = ALLOWED.some((d) => origin === 'https://' + d || origin === 'http://' + d) ||
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
   return {
     'access-control-allow-origin': ok ? origin : 'https://' + (ALLOWED[0] || ''),
     'access-control-allow-methods': 'GET,POST,OPTIONS',
