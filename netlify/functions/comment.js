@@ -439,13 +439,30 @@ exports.handler = async (event) => {
     }
 
     /* 首页那张“随机一帧”：只在有图的随笔里抽，避免抽到纯文字空图 */
+    /* 首页那张“随机一帧”：优先抽带图的，没有带图的就退到最新一条；
+       同时回报总则数，首屏底栏要用。 */
     if (method === 'GET' && action === 'random') {
-      const r = await pool.query(
-        `SELECT id, body, tags, image, visible, created_at FROM blog_memo
-         WHERE visible = true AND image IS NOT NULL AND image <> ''
-         ORDER BY random() LIMIT 1`
-      );
-      return json(event, 200, { errno: 0, data: r.rows.length ? memoOut(r.rows[0]) : null });
+      const [pic, cnt] = await Promise.all([
+        pool.query(
+          `SELECT id, body, tags, image, visible, created_at FROM blog_memo
+           WHERE visible = true AND image IS NOT NULL AND image <> ''
+           ORDER BY random() LIMIT 1`
+        ),
+        pool.query('SELECT count(*)::int AS n FROM blog_memo WHERE visible = true'),
+      ]);
+      const total = cnt.rows[0].n;
+      let row = pic.rows[0] || null;
+      if (!row && total) {
+        const last = await pool.query(
+          `SELECT id, body, tags, image, visible, created_at FROM blog_memo
+           WHERE visible = true ORDER BY created_at DESC, id DESC LIMIT 1`
+        );
+        row = last.rows[0] || null;
+      }
+      return json(event, 200, {
+        errno: 0,
+        data: { total, memo: row ? memoOut(row) : null },
+      });
     }
 
     if (method === 'POST' && action === 'memo_new') {
