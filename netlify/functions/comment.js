@@ -11,6 +11,12 @@
 //   GET  ?action=site                       全站总访问量
 //   POST ?action=siteview                   全站总访问量 +1
 //   POST ?action=seed {token,site,views}    把旧的统计数字灌进来（一次性）
+//   GET  ?action=memos&limit=20&offset=0&tag= 随笔列表 + 标签计数
+//   GET  ?action=random                     随机一条带图的随笔（首页那张“随机一帧”）
+//   POST ?action=memo_new  {token,body,tags,image}   发一则随笔
+//   POST ?action=memo_edit {token,id,...}    改 / 隐藏
+//   POST ?action=memo_del  {token,id}        删
+//   POST ?action=upload {token,data,ext}     把图提交进仓库 assets/memo/（GitHub API）
 
 const crypto = require('crypto');
 const { Pool } = require('pg');
@@ -35,6 +41,15 @@ const pool = new Pool({
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const SITE_PATH = '__site__';          /* blog_pageview 里用这一行存全站总访问量 */
+
+/* 图片没有服务器可存，就存进自己的仓库：Function 用 GitHub API 提交
+   assets/memo/<日期-随机>.webp，Pages 会在几十秒内把它发布出来。
+   令牌只需要这一个仓库的 contents:write，别给 repo 全权限。 */
+const GH_TOKEN = process.env.GITHUB_TOKEN || '';
+const GH_REPO = process.env.GITHUB_REPO || 'xierui2007/xierui2007.github.io';
+const GH_BRANCH = process.env.GITHUB_BRANCH || 'main';
+const MEMO_DIR = (process.env.MEMO_IMG_DIR || 'assets/memo').replace(/^\/+|\/+$/g, '');
+
 const ALLOWED = (process.env.SECURE_DOMAINS || 'xierui2007.github.io')
   .split(',')
   .map((s) => s.trim())
@@ -70,6 +85,15 @@ function ensureSchema() {
         key text PRIMARY KEY,
         value text NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS blog_memo (
+        id bigserial PRIMARY KEY,
+        body text NOT NULL DEFAULT '',
+        tags text[] NOT NULL DEFAULT '{}',
+        image text,
+        visible boolean NOT NULL DEFAULT true,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS blog_memo_time_idx ON blog_memo (created_at DESC, id DESC);
     `).catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
@@ -117,6 +141,32 @@ const json = (event, code, body) => ({
 });
 
 const str = (v, n) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n);
+
+/* 随笔的标签统一成 text[]：既接受 ["鲜食","日常"]，也接受 "鲜食, 日常 #读书" */
+function normalizeTags(input) {
+  let arr = [];
+  if (Array.isArray(input)) arr = input;
+  else arr = String(input == null ? '' : input).split(/[,，、\s#]+/);
+  const seen = new Set();
+  const out = [];
+  for (const raw of arr) {
+    const t = String(raw == null ? '' : raw).trim().replace(/^#+/, '').slice(0, 20);
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+const memoOut = (r) => ({
+  id: Number(r.id),
+  body: r.body || '',
+  tags: r.tags || [],
+  image: r.image || '',
+  visible: r.visible !== false,
+  createdAt: r.created_at,
+});
 
 function parseBody(event) {
   if (!event.body) return {};
@@ -172,6 +222,10 @@ exports.handler = async (event) => {
       ssl: env.PG_SSL || null,
       adminSet: !!env.ADMIN_TOKEN,
       adminLen: (env.ADMIN_TOKEN || '').length,
+      ghToken: !!GH_TOKEN,
+      ghRepo: GH_REPO,
+      ghBranch: GH_BRANCH,
+      memoDir: MEMO_DIR,
       node: process.version,
     };
     try {
@@ -281,6 +335,182 @@ exports.handler = async (event) => {
       if (!id) return json(event, 400, { errno: 1, errmsg: '缺少 id' });
       await pool.query('DELETE FROM blog_comment WHERE id = $1', [id]);
       return json(event, 200, { errno: 0, data: { id } });
+    }
+
+    /* ---- 随笔（碎片）---------------------------------------------------- */
+    if (method === 'GET' && action === 'memos') {
+      const limit = Math.min(60, Math.max(1, parseInt(qs.limit, 10) || 20));
+      const offset = Math.max(0, parseInt(qs.offset, 10) || 0);
+      const tag = str(qs.tag, 24);
+
+      const params = [];
+      let where = 'visible = true';
+      if (tag) {
+        params.push(tag);
+        where += ` AND $${params.length} = ANY(tags)`;
+      }
+      params.push(limit, offset);
+
+      const [list, total, allTotal, tagRows] = await Promise.all([
+        pool.query(
+          `SELECT id, body, tags, image, visible, created_at FROM blog_memo
+           WHERE ${where} ORDER BY created_at DESC, id DESC
+           LIMIT $${params.length - 1} OFFSET $${params.length}`,
+          params
+        ),
+        pool.query(`SELECT count(*)::int AS n FROM blog_memo WHERE ${where}`, tag ? [tag] : []),
+        pool.query('SELECT count(*)::int AS n FROM blog_memo WHERE visible = true'),
+        pool.query(
+          `SELECT t AS tag, count(*)::int AS n FROM blog_memo, unnest(tags) AS t
+           WHERE visible = true GROUP BY t ORDER BY n DESC, t ASC`
+        ),
+      ]);
+
+      return json(event, 200, {
+        errno: 0,
+        data: {
+          total: total.rows[0].n,
+          allTotal: allTotal.rows[0].n,
+          offset,
+          limit,
+          tag: tag || '',
+          tags: tagRows.rows.map((r) => ({ tag: r.tag, n: Number(r.n) })),
+          items: list.rows.map(memoOut),
+        },
+      });
+    }
+
+    /* 首页那张“随机一帧”：只在有图的随笔里抽，避免抽到纯文字空图 */
+    if (method === 'GET' && action === 'random') {
+      const r = await pool.query(
+        `SELECT id, body, tags, image, visible, created_at FROM blog_memo
+         WHERE visible = true AND image IS NOT NULL AND image <> ''
+         ORDER BY random() LIMIT 1`
+      );
+      return json(event, 200, { errno: 0, data: r.rows.length ? memoOut(r.rows[0]) : null });
+    }
+
+    if (method === 'POST' && action === 'memo_new') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.token))) {
+        return json(event, 401, { errno: 1, errmsg: '口令不对' });
+      }
+      const text = String(body.body == null ? '' : body.body).trim().slice(0, 4000);
+      const image = str(body.image, 300);
+      const tags = normalizeTags(body.tags);
+      if (!text && !image) {
+        return json(event, 400, { errno: 1, errmsg: '写点什么，或者贴张图' });
+      }
+      const r = await pool.query(
+        `INSERT INTO blog_memo (body, tags, image)
+         VALUES ($1, $2, $3)
+         RETURNING id, body, tags, image, visible, created_at`,
+        [text, tags, image || null]
+      );
+      return json(event, 200, { errno: 0, data: memoOut(r.rows[0]) });
+    }
+
+    if (method === 'POST' && action === 'memo_edit') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.token))) {
+        return json(event, 401, { errno: 1, errmsg: '口令不对' });
+      }
+      const id = Number(body.id);
+      if (!id) return json(event, 400, { errno: 1, errmsg: '缺少 id' });
+      const sets = [];
+      const vals = [];
+      if (body.body !== undefined) {
+        vals.push(String(body.body == null ? '' : body.body).trim().slice(0, 4000));
+        sets.push(`body = $${vals.length}`);
+      }
+      if (body.tags !== undefined) {
+        vals.push(normalizeTags(body.tags));
+        sets.push(`tags = $${vals.length}`);
+      }
+      if (body.image !== undefined) {
+        vals.push(str(body.image, 300) || null);
+        sets.push(`image = $${vals.length}`);
+      }
+      if (body.visible !== undefined) {
+        vals.push(body.visible === true || body.visible === 1 || body.visible === '1');
+        sets.push(`visible = $${vals.length}`);
+      }
+      if (!sets.length) return json(event, 400, { errno: 1, errmsg: '没有要改的字段' });
+      vals.push(id);
+      const r = await pool.query(
+        `UPDATE blog_memo SET ${sets.join(', ')} WHERE id = $${vals.length}
+         RETURNING id, body, tags, image, visible, created_at`,
+        vals
+      );
+      if (!r.rows.length) return json(event, 404, { errno: 1, errmsg: '没有这一则' });
+      return json(event, 200, { errno: 0, data: memoOut(r.rows[0]) });
+    }
+
+    if (method === 'POST' && action === 'memo_del') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.token))) {
+        return json(event, 401, { errno: 1, errmsg: '口令不对' });
+      }
+      const id = Number(body.id);
+      if (!id) return json(event, 400, { errno: 1, errmsg: '缺少 id' });
+      await pool.query('DELETE FROM blog_memo WHERE id = $1', [id]);
+      return json(event, 200, { errno: 0, data: { id } });
+    }
+
+    /* 图片上传：浏览器已经压成 webp，这里只负责把 base64 提交进仓库 */
+    if (method === 'POST' && action === 'upload') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.token))) {
+        return json(event, 401, { errno: 1, errmsg: '口令不对' });
+      }
+      if (!GH_TOKEN) {
+        return json(event, 501, {
+          errno: 1,
+          errmsg: '还没配置 GITHUB_TOKEN，暂时只能填图片链接',
+        });
+      }
+      const b64 = String(body.data || '').replace(/^data:[^;,]+;base64,/, '');
+      if (!b64) return json(event, 400, { errno: 1, errmsg: '没有图片数据' });
+      const buf = Buffer.from(b64, 'base64');
+      if (!buf.length) return json(event, 400, { errno: 1, errmsg: '图片数据是空的' });
+      if (buf.length > 3.5 * 1024 * 1024) {
+        return json(event, 413, { errno: 1, errmsg: '图太大了，压一下再传' });
+      }
+      const m = String(body.ext || 'webp').toLowerCase().match(/^(webp|png|jpe?g|gif|avif)$/);
+      const ext = m ? m[0].replace('jpeg', 'jpg') : 'webp';
+      const stamp = new Date().toISOString().slice(0, 10);
+      const name = `${stamp}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+      const path = `${MEMO_DIR}/${name}`;
+
+      const res = await fetch(`https://api.github.com/repos/${GH_REPO}/contents/${path}`, {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${GH_TOKEN}`,
+          accept: 'application/vnd.github+json',
+          'content-type': 'application/json',
+          'user-agent': 'ciallo-blog',
+        },
+        body: JSON.stringify({
+          message: `memo: ${name}`,
+          content: b64,
+          branch: GH_BRANCH,
+        }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return json(event, 502, {
+          errno: 1,
+          errmsg: 'GitHub 拒绝了：' + String(out.message || res.status).slice(0, 160),
+        });
+      }
+      return json(event, 200, {
+        errno: 0,
+        data: {
+          path,
+          raw: (out.content && out.content.download_url) || '',
+          size: buf.length,
+        },
+      });
     }
 
     if (method === 'GET') {
