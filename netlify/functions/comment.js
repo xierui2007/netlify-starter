@@ -553,6 +553,24 @@ exports.handler = async (event) => {
       return json(event, 200, { errno: 0, data: memoOut(r.rows[0]) });
     }
 
+    /* 整批收起 / 放出某个来源（同步进来的东西万一不想公开，一条命令全撤） */
+    if (method === 'POST' && action === 'memo_hide') {
+      const body = parseBody(event);
+      if (!(await checkAdmin(body.token))) {
+        return json(event, 401, { errno: 1, errmsg: '口令不对' });
+      }
+      const src = str(body.source, 16);
+      const on = body.visible !== false;      /* 默认隐藏；传 visible:true 就是放回 */
+      if (!src || src === 'manual') {
+        return json(event, 400, { errno: 1, errmsg: '要指定来源' });
+      }
+      const r = await pool.query(
+        'UPDATE blog_memo SET visible = $2 WHERE source = $1 RETURNING id',
+        [src, on]
+      );
+      return json(event, 200, { errno: 0, data: { source: src, visible: on, n: r.rowCount } });
+    }
+
     if (method === 'POST' && action === 'memo_del') {
       const body = parseBody(event);
       if (!(await checkAdmin(body.token))) {
