@@ -97,6 +97,14 @@ function ensureSchema() {
         created_at timestamptz NOT NULL DEFAULT now()
       );
       CREATE INDEX IF NOT EXISTS blog_memo_time_idx ON blog_memo (created_at DESC, id DESC);
+      /* 外部来源（微信读书等）：source 标渠道，ref 是源内唯一 id，
+         meta 存书名、作者、章节、链接这些不参与排版的附属信息。
+         唯一索引保证同一个想法无论同步多少次都只进一次。 */
+      ALTER TABLE blog_memo ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'manual';
+      ALTER TABLE blog_memo ADD COLUMN IF NOT EXISTS ref text;
+      ALTER TABLE blog_memo ADD COLUMN IF NOT EXISTS meta jsonb;
+      CREATE UNIQUE INDEX IF NOT EXISTS blog_memo_src_ref_idx
+        ON blog_memo (source, ref) WHERE ref IS NOT NULL;
       CREATE TABLE IF NOT EXISTS blog_asset (
         id text PRIMARY KEY,
         mime text NOT NULL,
@@ -177,6 +185,8 @@ const memoOut = (r) => ({
   image: r.image || '',
   visible: r.visible !== false,
   createdAt: r.created_at,
+  source: r.source || 'manual',
+  meta: r.meta || null,
 });
 
 function parseBody(event) {
@@ -377,7 +387,7 @@ exports.handler = async (event) => {
 
       const [list, total, allTotal, tagRows] = await Promise.all([
         pool.query(
-          `SELECT id, body, tags, image, visible, created_at FROM blog_memo
+          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
            WHERE ${where} ORDER BY created_at DESC, id DESC
            LIMIT $${params.length - 1} OFFSET $${params.length}`,
           params
@@ -444,7 +454,7 @@ exports.handler = async (event) => {
     if (method === 'GET' && action === 'random') {
       const [pic, cnt] = await Promise.all([
         pool.query(
-          `SELECT id, body, tags, image, visible, created_at FROM blog_memo
+          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
            WHERE visible = true AND image IS NOT NULL AND image <> ''
            ORDER BY random() LIMIT 1`
         ),
@@ -454,7 +464,7 @@ exports.handler = async (event) => {
       let row = pic.rows[0] || null;
       if (!row && total) {
         const last = await pool.query(
-          `SELECT id, body, tags, image, visible, created_at FROM blog_memo
+          `SELECT id, body, tags, image, visible, created_at, source, meta FROM blog_memo
            WHERE visible = true ORDER BY created_at DESC, id DESC LIMIT 1`
         );
         row = last.rows[0] || null;
@@ -476,25 +486,34 @@ exports.handler = async (event) => {
       if (!text && !image) {
         return json(event, 400, { errno: 1, errmsg: '写点什么，或者贴张图' });
       }
+      /* 外部来源：只有同步脚本会传。source 走白名单，免得被随手塞进奇怪的值 */
+      const SRC_OK = ['weread', 'bangumi', 'douban'];
+      const source = SRC_OK.includes(str(body.source, 16)) ? str(body.source, 16) : 'manual';
+      const ref = source === 'manual' ? null : str(body.ref, 120) || null;
+      const meta = source !== 'manual' && body.meta ? JSON.stringify(body.meta).slice(0, 4000) : null;
+
       /* 可选：补记以前的日期（不填就是现在） */
       let when = null;
       if (body.at) {
         const d = new Date(body.at);
         if (!isNaN(d.getTime())) when = d.toISOString();
       }
-      const r = when
-        ? await pool.query(
-            `INSERT INTO blog_memo (body, tags, image, created_at)
-             VALUES ($1, $2, $3, $4)
-             RETURNING id, body, tags, image, visible, created_at`,
-            [text, tags, image || null, when]
-          )
-        : await pool.query(
-            `INSERT INTO blog_memo (body, tags, image)
-             VALUES ($1, $2, $3)
-             RETURNING id, body, tags, image, visible, created_at`,
-            [text, tags, image || null]
-          );
+      /* 同一个 source+ref 只进一次；重复调用返回既有的那一条，不报错 */
+      const r = await pool.query(
+        `INSERT INTO blog_memo (body, tags, image, created_at, source, ref, meta)
+         VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()), $5, $6, $7::jsonb)
+         ON CONFLICT (source, ref) WHERE ref IS NOT NULL DO NOTHING
+         RETURNING id, body, tags, image, visible, created_at, source, meta`,
+        [text, tags, image || null, when, source, ref, meta]
+      );
+      if (!r.rows.length) {
+        return json(event, 200, {
+          errno: 0,
+          data: null,
+          skipped: true,
+          errmsg: '这条之前已经同步过了',
+        });
+      }
       return json(event, 200, { errno: 0, data: memoOut(r.rows[0]) });
     }
 
