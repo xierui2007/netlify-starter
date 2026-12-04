@@ -226,6 +226,11 @@ exports.handler = async (event) => {
         return json(event, 401, { errno: 1, errmsg: '当前口令不对，改不了' });
       }
       const next = String(body.next == null ? '' : body.next).trim();
+      if (body.clear === true) {
+        /* 清掉自定义密码，退回环境变量里的 ADMIN_TOKEN */
+        await pool.query("DELETE FROM blog_setting WHERE key = 'admin_pass'");
+        return json(event, 200, { errno: 0, data: true });
+      }
       if (next.length < 6 || next.length > 64) {
         return json(event, 400, { errno: 1, errmsg: '密码要 6 到 64 位' });
       }
